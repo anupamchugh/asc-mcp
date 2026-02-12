@@ -1,0 +1,15 @@
+[project]
+name = "asc-mcp"
+version = "0.1.0"
+description = "App Store Connect MCP Server — the WRITE side. Ships apps from CLI."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "fastmcp>=0.1.0",
+    "PyJWT>=2.8.0",
+    "cryptography>=41.0.0",
+]
+
+[project.scripts]
+asc-mcp = "server:mcp.run"
