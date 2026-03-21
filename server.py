@@ -1046,8 +1046,157 @@ def _action_schema() -> str:
             "TestFlight: use testflight_setup for one-call setup, or individual actions",
             "ship_app: composite that preps an app for submission in one call (find app, attach build, age rating, etc.)",
             "Adding testers: add_beta_tester needs app_id + email, optionally group_id",
+            "Diagnostics: get_crash_signatures + get_crash_logs for TestFlight/App Store crash reports",
         ],
     })
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics — crash logs & performance metrics
+# ---------------------------------------------------------------------------
+
+def _action_get_crash_signatures(build_id: str) -> str:
+    """Get diagnostic (crash) signatures for a build."""
+    result = _api(
+        "GET",
+        f"/v1/builds/{build_id}/diagnosticSignatures"
+        f"?filter[diagnosticType]=DISK_WRITES,HANGS,LAUNCHES"
+        f"&limit=20",
+    )
+    if "ok" in result and not result["ok"]:
+        # Try without filter (some API versions don't support all types)
+        result = _api("GET", f"/v1/builds/{build_id}/diagnosticSignatures?limit=20")
+        if "ok" in result and not result["ok"]:
+            return json.dumps(result)
+
+    signatures = []
+    for sig in result.get("data", []):
+        a = sig["attributes"]
+        signatures.append({
+            "id": sig["id"],
+            "type": a.get("diagnosticType"),
+            "signature": a.get("signature"),
+            "weight": a.get("weight"),
+            "insight": a.get("insight"),
+        })
+    return json.dumps({"ok": True, "build_id": build_id, "signatures": signatures, "count": len(signatures)})
+
+
+def _action_get_crash_logs(signature_id: str) -> str:
+    """Get individual crash log entries for a diagnostic signature."""
+    result = _api("GET", f"/v1/diagnosticSignatures/{signature_id}/logs?limit=10")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+
+    logs = []
+    for log in result.get("data", []):
+        a = log["attributes"]
+        logs.append({
+            "id": log["id"],
+            "diagnostic_type": a.get("diagnosticType"),
+            "call_stack_tree": a.get("callStackTree"),
+        })
+    return json.dumps({"ok": True, "signature_id": signature_id, "logs": logs, "count": len(logs)})
+
+
+def _action_get_perf_metrics(build_id: str) -> str:
+    """Get performance and power metrics for a build."""
+    result = _api("GET", f"/v1/builds/{build_id}/perfPowerMetrics")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+
+    # perfPowerMetrics returns a different structure
+    metrics = []
+    for item in result.get("data", []):
+        metrics.append({
+            "id": item.get("id"),
+            "type": item.get("type"),
+            "attributes": item.get("attributes"),
+        })
+    return json.dumps({"ok": True, "build_id": build_id, "metrics": metrics, "count": len(metrics)})
+
+
+def _action_get_beta_feedback(app_id: str) -> str:
+    """Get TestFlight beta feedback (includes crash reports submitted by testers)."""
+    # First get builds
+    builds_result = _api("GET", f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=5")
+    if "ok" in builds_result and not builds_result["ok"]:
+        return json.dumps(builds_result)
+
+    all_feedback = []
+    for build in builds_result.get("data", []):
+        build_id = build["id"]
+        build_version = build["attributes"].get("version", "?")
+        feedback_result = _api("GET", f"/v1/builds/{build_id}/betaBuildLocalizations")
+        if "ok" not in feedback_result or feedback_result.get("ok", True):
+            for fb in feedback_result.get("data", []):
+                a = fb["attributes"]
+                all_feedback.append({
+                    "build_id": build_id,
+                    "build_version": build_version,
+                    "locale": a.get("locale"),
+                    "whats_new": a.get("whatsNew"),
+                })
+
+        # Also try to get beta tester feedback
+        tester_result = _api("GET", f"/v1/builds/{build_id}/individualTesters?limit=10")
+        if "ok" not in tester_result or tester_result.get("ok", True):
+            for tester in tester_result.get("data", []):
+                a = tester["attributes"]
+                all_feedback.append({
+                    "build_id": build_id,
+                    "build_version": build_version,
+                    "tester": f"{a.get('firstName', '')} {a.get('lastName', '')}".strip(),
+                    "email": a.get("email"),
+                    "status": a.get("inviteType"),
+                })
+
+    return json.dumps({"ok": True, "feedback": all_feedback, "count": len(all_feedback)})
+
+
+def _action_diagnose_app(app_id: str) -> str:
+    """Composite: get all builds + crash signatures for the most recent builds."""
+    builds_result = _api(
+        "GET",
+        f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=5"
+        f"&fields[builds]=version,processingState,uploadedDate,usesNonExemptEncryption,minOsVersion",
+    )
+    if "ok" in builds_result and not builds_result["ok"]:
+        return json.dumps(builds_result)
+
+    report = {"ok": True, "builds": []}
+    for build in builds_result.get("data", []):
+        build_id = build["id"]
+        attrs = build["attributes"]
+        build_info = {
+            "id": build_id,
+            "version": attrs.get("version"),
+            "state": attrs.get("processingState"),
+            "uploaded": attrs.get("uploadedDate"),
+        }
+
+        # Get crash signatures for this build
+        sigs_result = _api("GET", f"/v1/builds/{build_id}/diagnosticSignatures?limit=10")
+        if "ok" not in sigs_result or sigs_result.get("ok", True):
+            crash_sigs = []
+            for sig in sigs_result.get("data", []):
+                a = sig["attributes"]
+                crash_sigs.append({
+                    "id": sig["id"],
+                    "type": a.get("diagnosticType"),
+                    "signature": a.get("signature"),
+                    "weight": a.get("weight"),
+                })
+            build_info["crash_signatures"] = crash_sigs
+            build_info["crash_count"] = len(crash_sigs)
+        else:
+            build_info["crash_signatures"] = []
+            build_info["crash_count"] = 0
+            build_info["diag_error"] = sigs_result.get("errors", ["unknown"])
+
+        report["builds"].append(build_info)
+
+    return json.dumps(report)
 
 
 # ---------------------------------------------------------------------------
@@ -1102,6 +1251,8 @@ def asc(
     beta_description: Optional[str] = None,
     feedback_email: Optional[str] = None,
     email_addr: Optional[str] = None,
+    # Diagnostics
+    signature_id: Optional[str] = None,
 ) -> str:
     """
     App Store Connect — the WRITE side. Ships apps from CLI.
@@ -1138,6 +1289,13 @@ def asc(
         add_beta_tester     — Add tester by email (needs app_id + email_addr, optional group_id)
         set_beta_whats_new  — Set "What to Test" for a build (needs build_id + whats_new)
         set_beta_app_info   — Set TestFlight app description + feedback email (needs app_id)
+
+      DIAGNOSTICS:
+        get_crash_signatures — Get crash/hang/launch signatures for a build (needs build_id)
+        get_crash_logs       — Get crash log call stacks for a signature (needs signature_id)
+        get_perf_metrics     — Get performance & power metrics for a build (needs build_id)
+        get_beta_feedback    — Get TestFlight tester feedback for recent builds (needs app_id)
+        diagnose_app         — Composite: all builds + crash signatures in one call (needs app_id)
 
       COMPOSITE (multi-step in one call):
         testflight_setup    — One call: encryption + beta info + what-to-test + group + assign build (needs app_id + build_id + whats_new)
@@ -1266,11 +1424,32 @@ def asc(
             if not bundle_id:
                 return json.dumps({"ok": False, "error": "bundle_id required"})
             return _action_ship_app(bundle_id)
+        # --- Diagnostics ---
+        elif action == "get_crash_signatures":
+            if not build_id:
+                return json.dumps({"ok": False, "error": "build_id required"})
+            return _action_get_crash_signatures(build_id)
+        elif action == "get_crash_logs":
+            if not signature_id:
+                return json.dumps({"ok": False, "error": "signature_id required"})
+            return _action_get_crash_logs(signature_id)
+        elif action == "get_perf_metrics":
+            if not build_id:
+                return json.dumps({"ok": False, "error": "build_id required"})
+            return _action_get_perf_metrics(build_id)
+        elif action == "get_beta_feedback":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_get_beta_feedback(app_id)
+        elif action == "diagnose_app":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_diagnose_app(app_id)
         else:
             return json.dumps({
                 "ok": False,
                 "error": f"Unknown action: {action}",
-                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | testflight_setup | ship_app",
+                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | testflight_setup | ship_app | get_crash_signatures | get_crash_logs | get_perf_metrics | get_beta_feedback | diagnose_app",
             })
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
