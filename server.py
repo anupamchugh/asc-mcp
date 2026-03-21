@@ -39,7 +39,7 @@ from fastmcp import FastMCP
 
 mcp = FastMCP(
     "asc-mcp",
-    instructions="App Store Connect write-side MCP. Ships apps: metadata, screenshots, age rating, pricing, review submission.",
+    instructions="App Store Connect MCP. Full pipeline: register bundle ID, ship apps (metadata, screenshots, age rating, pricing, review submission), TestFlight (groups, testers, builds). Use 'schema' for API gotchas. Use 'ship_app' or 'testflight_setup' for one-call composites.",
 )
 
 # ---------------------------------------------------------------------------
@@ -271,7 +271,7 @@ def _action_get_version(version_id: str) -> str:
 
 
 def _action_get_builds(app_id: str) -> str:
-    result = _api("GET", f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=5")
+    result = _api("GET", f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=5&fields[builds]=version,processingState,uploadedDate,usesNonExemptEncryption,minOsVersion,expirationDate")
     if "ok" in result and not result["ok"]:
         return json.dumps(result)
     builds = []
@@ -283,6 +283,8 @@ def _action_get_builds(app_id: str) -> str:
             "state": a.get("processingState"),
             "uploaded": a.get("uploadedDate"),
             "encryption": a.get("usesNonExemptEncryption"),
+            "minOs": a.get("minOsVersion"),
+            "expires": a.get("expirationDate"),
         })
     return json.dumps({"ok": True, "builds": builds})
 
@@ -707,6 +709,324 @@ def _action_check_submission(app_id: str) -> str:
     return json.dumps({"ok": True, "submissions": subs})
 
 
+# ---------------------------------------------------------------------------
+# Bundle ID + TestFlight actions (added from real shipping session gaps)
+# ---------------------------------------------------------------------------
+
+def _action_register_bundle_id(identifier: str, name: str, platform: str = "IOS") -> str:
+    """Register a new bundle ID. Platform: IOS, MAC_OS, or UNIVERSAL."""
+    platform = platform.upper()
+    if platform not in ("IOS", "MAC_OS", "UNIVERSAL"):
+        return json.dumps({"ok": False, "error": f"Invalid platform: {platform}. Use IOS, MAC_OS, or UNIVERSAL"})
+
+    result = _api("POST", "/v1/bundleIds", {
+        "data": {
+            "type": "bundleIds",
+            "attributes": {
+                "identifier": identifier,
+                "name": name,
+                "platform": platform,
+            }
+        }
+    })
+    if "ok" in result and not result["ok"]:
+        # 409 = already exists
+        if result.get("status") == 409:
+            return json.dumps({"ok": True, "already_exists": True, "identifier": identifier})
+        return json.dumps(result)
+    return json.dumps({
+        "ok": True,
+        "id": result["data"]["id"],
+        "identifier": result["data"]["attributes"]["identifier"],
+        "platform": result["data"]["attributes"]["platform"],
+    })
+
+
+def _action_list_beta_groups(app_id: str) -> str:
+    """List all beta groups (internal + external) for an app."""
+    result = _api("GET", f"/v1/apps/{app_id}/betaGroups?limit=50")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    groups = []
+    for g in result.get("data", []):
+        a = g["attributes"]
+        groups.append({
+            "id": g["id"],
+            "name": a.get("name"),
+            "isInternal": a.get("isInternalGroup"),
+            "publicLink": a.get("publicLinkEnabled"),
+        })
+    return json.dumps({"ok": True, "groups": groups})
+
+
+def _action_create_beta_group(app_id: str, name: str, is_internal: bool = True) -> str:
+    """Create a new beta testing group."""
+    result = _api("POST", "/v1/betaGroups", {
+        "data": {
+            "type": "betaGroups",
+            "attributes": {
+                "name": name,
+                "isInternalGroup": is_internal,
+            },
+            "relationships": {
+                "app": {"data": {"type": "apps", "id": app_id}},
+            },
+        }
+    })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "group_id": result["data"]["id"], "name": name, "isInternal": is_internal})
+
+
+def _action_add_build_to_group(group_id: str, build_id: str) -> str:
+    """Add a build to a beta testing group."""
+    result = _api("POST", f"/v1/betaGroups/{group_id}/relationships/builds", {
+        "data": [{"type": "builds", "id": build_id}]
+    })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "group_id": group_id, "build_id": build_id})
+
+
+def _action_add_beta_tester(
+    app_id: str,
+    email_addr: str,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
+    group_id: Optional[str] = None,
+) -> str:
+    """Add a beta tester by email. Optionally add to a specific group."""
+    attrs: Dict[str, Any] = {"email": email_addr}
+    if first_name:
+        attrs["firstName"] = first_name
+    if last_name:
+        attrs["lastName"] = last_name
+
+    relationships: Dict[str, Any] = {
+        "apps": {"data": [{"type": "apps", "id": app_id}]},
+    }
+    if group_id:
+        relationships["betaGroups"] = {"data": [{"type": "betaGroups", "id": group_id}]}
+
+    result = _api("POST", "/v1/betaTesters", {
+        "data": {
+            "type": "betaTesters",
+            "attributes": attrs,
+            "relationships": relationships,
+        }
+    })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "tester_id": result["data"]["id"], "email": email_addr})
+
+
+def _action_list_beta_testers(app_id: str) -> str:
+    """List beta testers for an app."""
+    result = _api("GET", f"/v1/betaTesters?filter[apps]={app_id}&limit=50")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    testers = []
+    for t in result.get("data", []):
+        a = t["attributes"]
+        testers.append({
+            "id": t["id"],
+            "email": a.get("email"),
+            "firstName": a.get("firstName"),
+            "lastName": a.get("lastName"),
+            "inviteType": a.get("inviteType"),
+            "state": a.get("state"),
+        })
+    return json.dumps({"ok": True, "testers": testers})
+
+
+def _action_set_beta_whats_new(build_id: str, whats_new: str) -> str:
+    """Set 'What to Test' for a build in TestFlight."""
+    # Check for existing localization
+    locs = _api("GET", f"/v1/builds/{build_id}/betaBuildLocalizations")
+    if "ok" in locs and not locs["ok"]:
+        return json.dumps(locs)
+
+    existing = locs.get("data", [])
+    if existing:
+        loc_id = existing[0]["id"]
+        result = _api("PATCH", f"/v1/betaBuildLocalizations/{loc_id}", {
+            "data": {
+                "type": "betaBuildLocalizations",
+                "id": loc_id,
+                "attributes": {"whatsNew": whats_new},
+            }
+        })
+    else:
+        result = _api("POST", "/v1/betaBuildLocalizations", {
+            "data": {
+                "type": "betaBuildLocalizations",
+                "attributes": {"locale": "en-US", "whatsNew": whats_new},
+                "relationships": {
+                    "build": {"data": {"type": "builds", "id": build_id}},
+                },
+            }
+        })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "build_id": build_id, "whatsNew": whats_new[:100] + "..."})
+
+
+def _action_set_beta_app_info(
+    app_id: str,
+    beta_description: Optional[str] = None,
+    feedback_email: Optional[str] = None,
+) -> str:
+    """Set TestFlight app-level info (description + feedback email)."""
+    locs = _api("GET", f"/v1/apps/{app_id}/betaAppLocalizations")
+    if "ok" in locs and not locs["ok"]:
+        return json.dumps(locs)
+
+    attrs = {}
+    if beta_description is not None:
+        attrs["description"] = beta_description
+    if feedback_email is not None:
+        attrs["feedbackEmail"] = feedback_email
+
+    if not attrs:
+        return json.dumps({"ok": False, "error": "Provide beta_description and/or feedback_email"})
+
+    existing = locs.get("data", [])
+    if existing:
+        loc_id = existing[0]["id"]
+        result = _api("PATCH", f"/v1/betaAppLocalizations/{loc_id}", {
+            "data": {"type": "betaAppLocalizations", "id": loc_id, "attributes": attrs}
+        })
+    else:
+        attrs["locale"] = "en-US"
+        result = _api("POST", "/v1/betaAppLocalizations", {
+            "data": {
+                "type": "betaAppLocalizations",
+                "attributes": attrs,
+                "relationships": {
+                    "app": {"data": {"type": "apps", "id": app_id}},
+                },
+            }
+        })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "updated": list(attrs.keys())})
+
+
+def _action_testflight_setup(
+    app_id: str,
+    build_id: str,
+    whats_new: str,
+    beta_description: Optional[str] = None,
+    feedback_email: Optional[str] = None,
+    group_name: str = "Internal Testers",
+) -> str:
+    """Composite: one-call TestFlight setup. Sets encryption, beta info, what-to-test,
+    creates/finds internal group, and adds build to it."""
+    steps = []
+
+    # 1. Set encryption to false (most apps)
+    enc = _action_set_encryption(build_id, uses_non_exempt=False)
+    steps.append({"set_encryption": json.loads(enc)})
+
+    # 2. Set beta app info if provided
+    if beta_description or feedback_email:
+        info = _action_set_beta_app_info(app_id, beta_description, feedback_email)
+        steps.append({"beta_app_info": json.loads(info)})
+
+    # 3. Set what to test
+    wn = _action_set_beta_whats_new(build_id, whats_new)
+    steps.append({"whats_new": json.loads(wn)})
+
+    # 4. Find or create internal group
+    groups = _api("GET", f"/v1/apps/{app_id}/betaGroups?filter[isInternalGroup]=true")
+    group_id = None
+    if groups.get("data"):
+        group_id = groups["data"][0]["id"]
+        steps.append({"group": "found_existing", "id": group_id, "name": groups["data"][0]["attributes"]["name"]})
+    else:
+        grp = _api("POST", "/v1/betaGroups", {
+            "data": {
+                "type": "betaGroups",
+                "attributes": {"name": group_name, "isInternalGroup": True},
+                "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
+            }
+        })
+        if grp.get("data"):
+            group_id = grp["data"]["id"]
+            steps.append({"group": "created", "id": group_id, "name": group_name})
+        else:
+            steps.append({"group": "failed", "error": grp})
+
+    # 5. Add build to group
+    if group_id:
+        add = _api("POST", f"/v1/betaGroups/{group_id}/relationships/builds", {
+            "data": [{"type": "builds", "id": build_id}]
+        })
+        steps.append({"add_build_to_group": "ok" if add.get("ok") or add == {"ok": True} else add})
+
+    return json.dumps({"ok": True, "steps": steps})
+
+
+def _action_ship_app(bundle_id: str) -> str:
+    """Composite: prepare an app for submission. Finds the app, latest version,
+    latest valid build, sets encryption, attaches build, sets age rating 4+,
+    and declares no third-party content."""
+    steps = []
+
+    # 1. Find app
+    app_result = _api("GET", f"/v1/apps?filter[bundleId]={bundle_id}")
+    apps = app_result.get("data", [])
+    if not apps:
+        return json.dumps({"ok": False, "error": f"App not found: {bundle_id}"})
+    app_id = apps[0]["id"]
+    app_name = apps[0]["attributes"]["name"]
+    steps.append({"app": app_name, "id": app_id})
+
+    # 2. Get latest version
+    versions = _api("GET", f"/v1/apps/{app_id}/appStoreVersions?limit=1")
+    if not versions.get("data"):
+        return json.dumps({"ok": False, "error": "No app store version found"})
+    version = versions["data"][0]
+    version_id = version["id"]
+    version_str = version["attributes"]["versionString"]
+    version_state = version["attributes"]["appStoreState"]
+    steps.append({"version": version_str, "state": version_state, "id": version_id})
+
+    # 3. Get latest valid build
+    builds = _api("GET", f"/v1/builds?filter[app]={app_id}&filter[processingState]=VALID&sort=-uploadedDate&limit=1")
+    if not builds.get("data"):
+        return json.dumps({"ok": False, "error": "No valid build found. Upload a build first."})
+    build = builds["data"][0]
+    build_id = build["id"]
+    build_ver = build["attributes"]["version"]
+    steps.append({"build": build_ver, "id": build_id})
+
+    # 4. Set encryption
+    enc = json.loads(_action_set_encryption(build_id, uses_non_exempt=False))
+    steps.append({"encryption": enc.get("ok", False)})
+
+    # 5. Attach build to version
+    attach = json.loads(_action_attach_build(version_id, build_id))
+    steps.append({"attach_build": attach.get("ok", False)})
+
+    # 6. Set age rating 4+
+    age = json.loads(_action_set_age_rating(app_id, all_none=True))
+    steps.append({"age_rating": age.get("ok", False)})
+
+    # 7. Declare no third-party content
+    rights = json.loads(_action_set_content_rights(app_id, uses_third_party=False))
+    steps.append({"content_rights": rights.get("ok", False)})
+
+    return json.dumps({
+        "ok": True,
+        "app_id": app_id,
+        "version_id": version_id,
+        "build_id": build_id,
+        "steps": steps,
+        "next": "Now upload_metadata, upload_screenshots, create_review_detail, then submit_for_review",
+    })
+
+
 def _action_schema() -> str:
     """Return all known schemas — saves the agent from discovering them via trial and error."""
     return json.dumps({
@@ -723,6 +1043,9 @@ def _action_schema() -> str:
             "Review detail phone must be international format: '+44 844 209 0611'",
             "Privacy nutrition labels cannot be set via API — use ASC web UI",
             "Encryption: most apps use usesNonExemptEncryption=false (HTTPS only)",
+            "TestFlight: use testflight_setup for one-call setup, or individual actions",
+            "ship_app: composite that preps an app for submission in one call (find app, attach build, age rating, etc.)",
+            "Adding testers: add_beta_tester needs app_id + email, optionally group_id",
         ],
     })
 
@@ -768,21 +1091,35 @@ def asc(
     # Screenshots
     display_type: Optional[str] = None,
     screenshot_paths: Optional[List[str]] = None,
+    # Bundle ID registration
+    identifier: Optional[str] = None,
+    name: Optional[str] = None,
+    platform: str = "IOS",
+    # TestFlight
+    group_id: Optional[str] = None,
+    group_name: str = "Internal Testers",
+    is_internal: bool = True,
+    beta_description: Optional[str] = None,
+    feedback_email: Optional[str] = None,
+    email_addr: Optional[str] = None,
 ) -> str:
     """
     App Store Connect — the WRITE side. Ships apps from CLI.
 
     Actions:
       READ:
-        schema         — Return all ASC API schemas (age rating fields, categories, screenshot types)
-        list_apps      — List all apps
-        find_app       — Find app by bundle_id
-        get_app        — Get app details + versions (needs app_id)
-        get_version    — Get version details + localizations (needs version_id)
-        get_builds     — List recent builds (needs app_id)
-        check_submission — Check review submission status (needs app_id)
+        schema             — Return all ASC API schemas (age rating fields, categories, screenshot types)
+        list_apps          — List all apps
+        find_app           — Find app by bundle_id
+        get_app            — Get app details + versions (needs app_id)
+        get_version        — Get version details + localizations (needs version_id)
+        get_builds         — List recent builds with TestFlight status (needs app_id)
+        check_submission   — Check review submission status (needs app_id)
+        list_beta_groups   — List TestFlight beta groups (needs app_id)
+        list_beta_testers  — List TestFlight testers (needs app_id)
 
       WRITE:
+        register_bundle_id — Register a new bundle ID (needs identifier + name, optional platform)
         upload_metadata     — Upload description/keywords/promo/etc (needs version_id + fields)
         upload_app_info     — Set subtitle/privacy_url/categories (needs app_id + fields)
         set_age_rating      — Set age rating, all NONE by default (needs app_id)
@@ -794,6 +1131,17 @@ def asc(
         create_review_detail — Set reviewer contact info (needs version_id + contact fields)
         upload_screenshots  — Upload screenshots (needs version_id + display_type + screenshot_paths)
         submit_for_review   — Submit for App Review (needs app_id + version_id)
+
+      TESTFLIGHT:
+        create_beta_group   — Create a beta testing group (needs app_id + name)
+        add_build_to_group  — Add build to beta group (needs group_id + build_id)
+        add_beta_tester     — Add tester by email (needs app_id + email_addr, optional group_id)
+        set_beta_whats_new  — Set "What to Test" for a build (needs build_id + whats_new)
+        set_beta_app_info   — Set TestFlight app description + feedback email (needs app_id)
+
+      COMPOSITE (multi-step in one call):
+        testflight_setup    — One call: encryption + beta info + what-to-test + group + assign build (needs app_id + build_id + whats_new)
+        ship_app            — One call: find app + attach build + age rating + content rights (needs bundle_id)
 
     Returns JSON with ok=true/false.
     """
@@ -875,11 +1223,54 @@ def asc(
             if not app_id or not version_id:
                 return json.dumps({"ok": False, "error": "app_id and version_id required"})
             return _action_submit_for_review(app_id, version_id)
+        # --- Bundle ID ---
+        elif action == "register_bundle_id":
+            if not identifier or not name:
+                return json.dumps({"ok": False, "error": "identifier (e.g. com.example.app) and name required"})
+            return _action_register_bundle_id(identifier, name, platform)
+        # --- TestFlight ---
+        elif action == "list_beta_groups":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_list_beta_groups(app_id)
+        elif action == "create_beta_group":
+            if not app_id or not name:
+                return json.dumps({"ok": False, "error": "app_id and name required"})
+            return _action_create_beta_group(app_id, name, is_internal)
+        elif action == "add_build_to_group":
+            if not group_id or not build_id:
+                return json.dumps({"ok": False, "error": "group_id and build_id required"})
+            return _action_add_build_to_group(group_id, build_id)
+        elif action == "add_beta_tester":
+            if not app_id or not email_addr:
+                return json.dumps({"ok": False, "error": "app_id and email_addr required"})
+            return _action_add_beta_tester(app_id, email_addr, first_name, last_name, group_id)
+        elif action == "list_beta_testers":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_list_beta_testers(app_id)
+        elif action == "set_beta_whats_new":
+            if not build_id or not whats_new:
+                return json.dumps({"ok": False, "error": "build_id and whats_new required"})
+            return _action_set_beta_whats_new(build_id, whats_new)
+        elif action == "set_beta_app_info":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_set_beta_app_info(app_id, beta_description, feedback_email)
+        # --- Composites ---
+        elif action == "testflight_setup":
+            if not app_id or not build_id or not whats_new:
+                return json.dumps({"ok": False, "error": "app_id, build_id, and whats_new required"})
+            return _action_testflight_setup(app_id, build_id, whats_new, beta_description, feedback_email, group_name)
+        elif action == "ship_app":
+            if not bundle_id:
+                return json.dumps({"ok": False, "error": "bundle_id required"})
+            return _action_ship_app(bundle_id)
         else:
             return json.dumps({
                 "ok": False,
                 "error": f"Unknown action: {action}",
-                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review",
+                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | testflight_setup | ship_app",
             })
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
