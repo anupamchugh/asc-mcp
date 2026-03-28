@@ -1200,6 +1200,215 @@ def _action_diagnose_app(app_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# In-App Purchase actions
+# ---------------------------------------------------------------------------
+
+IAP_TYPES = {"NON_CONSUMABLE", "CONSUMABLE", "NON_RENEWING_SUBSCRIPTION"}
+
+def _action_list_iaps(app_id: str) -> str:
+    result = _api("GET", f"/v1/apps/{app_id}/inAppPurchasesV2?limit=50")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    iaps = []
+    for iap in result.get("data", []):
+        a = iap["attributes"]
+        iaps.append({
+            "id": iap["id"],
+            "name": a.get("name"),
+            "productId": a.get("productId"),
+            "type": a.get("inAppPurchaseType"),
+            "state": a.get("state"),
+            "reviewNote": a.get("reviewNote"),
+        })
+    return json.dumps({"ok": True, "iaps": iaps, "count": len(iaps)})
+
+
+def _action_create_iap(app_id: str, product_id: str, ref_name: str,
+                        iap_type: str = "NON_CONSUMABLE", review_note: str = "") -> str:
+    iap_type = iap_type.upper()
+    if iap_type not in IAP_TYPES:
+        return json.dumps({"ok": False, "error": f"Invalid iap_type. Must be one of: {IAP_TYPES}"})
+
+    payload = {
+        "data": {
+            "type": "inAppPurchases",
+            "attributes": {
+                "name": ref_name,
+                "productId": product_id,
+                "inAppPurchaseType": iap_type,
+            },
+            "relationships": {
+                "app": {"data": {"type": "apps", "id": app_id}},
+            },
+        }
+    }
+    if review_note:
+        payload["data"]["attributes"]["reviewNote"] = review_note
+
+    result = _api("POST", "/v2/inAppPurchases", payload)
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+
+    iap_data = result.get("data", {})
+    return json.dumps({
+        "ok": True,
+        "iap_id": iap_data.get("id"),
+        "productId": iap_data.get("attributes", {}).get("productId"),
+        "state": iap_data.get("attributes", {}).get("state"),
+    })
+
+
+def _action_create_iap_localization(iap_id: str, display_name: str,
+                                      iap_description: str, locale: str = "en-US") -> str:
+    payload = {
+        "data": {
+            "type": "inAppPurchaseLocalizations",
+            "attributes": {
+                "name": display_name,
+                "description": iap_description,
+                "locale": locale,
+            },
+            "relationships": {
+                "inAppPurchaseV2": {"data": {"type": "inAppPurchases", "id": iap_id}},
+            },
+        }
+    }
+    result = _api("POST", "/v1/inAppPurchaseLocalizations", payload)
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+
+    loc_data = result.get("data", {})
+    return json.dumps({
+        "ok": True,
+        "localization_id": loc_data.get("id"),
+        "locale": loc_data.get("attributes", {}).get("locale"),
+    })
+
+
+def _action_set_iap_price(iap_id: str, price_usd: str) -> str:
+    """Set IAP price. Looks up the matching price point for USD, then creates a schedule."""
+    # Step 1: Get price points for USA
+    result = _api("GET", f"/v2/inAppPurchases/{iap_id}/pricePoints?filter[territory]=USA&limit=200")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+
+    # Find matching price point
+    target = float(price_usd)
+    matching_point = None
+    for pp in result.get("data", []):
+        amount = pp.get("attributes", {}).get("customerPrice")
+        if amount and abs(float(amount) - target) < 0.01:
+            matching_point = pp["id"]
+            break
+
+    if not matching_point:
+        # Return available prices for debugging
+        available = []
+        for pp in result.get("data", [])[:20]:
+            amount = pp.get("attributes", {}).get("customerPrice")
+            if amount:
+                available.append(amount)
+        return json.dumps({
+            "ok": False,
+            "error": f"No price point found for ${price_usd}",
+            "available_usd_prices_sample": sorted(set(available)),
+        })
+
+    # Step 2: Create price schedule
+    temp_id = "${manual-price}"
+    payload = {
+        "data": {
+            "type": "inAppPurchasePriceSchedules",
+            "relationships": {
+                "inAppPurchase": {"data": {"type": "inAppPurchases", "id": iap_id}},
+                "baseTerritory": {"data": {"type": "territories", "id": "USA"}},
+                "manualPrices": {"data": [{"type": "inAppPurchasePrices", "id": temp_id}]},
+            },
+        },
+        "included": [
+            {
+                "type": "inAppPurchasePrices",
+                "id": temp_id,
+                "relationships": {
+                    "inAppPurchasePricePoint": {
+                        "data": {"type": "inAppPurchasePricePoints", "id": matching_point},
+                    },
+                    "inAppPurchaseV2": {
+                        "data": {"type": "inAppPurchases", "id": iap_id},
+                    },
+                },
+            }
+        ],
+    }
+    sched_result = _api("POST", "/v1/inAppPurchasePriceSchedules", payload)
+    if "ok" in sched_result and not sched_result["ok"]:
+        return json.dumps(sched_result)
+
+    return json.dumps({"ok": True, "price_usd": price_usd, "price_point_id": matching_point})
+
+
+def _action_submit_iap(iap_id: str) -> str:
+    payload = {
+        "data": {
+            "type": "inAppPurchaseSubmissions",
+            "relationships": {
+                "inAppPurchaseV2": {"data": {"type": "inAppPurchases", "id": iap_id}},
+            },
+        }
+    }
+    result = _api("POST", "/v1/inAppPurchaseSubmissions", payload)
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "submitted": True})
+
+
+def _action_create_iap_full(app_id: str, product_id: str, ref_name: str,
+                              display_name: str, iap_description: str,
+                              price_usd: str = "9.99",
+                              iap_type: str = "NON_CONSUMABLE",
+                              review_note: str = "",
+                              submit: bool = False) -> str:
+    """Composite: create IAP + localization + pricing + optional submit in one call."""
+    steps = {}
+
+    # Step 1: Create IAP
+    create_raw = _action_create_iap(app_id, product_id, ref_name, iap_type, review_note)
+    create = json.loads(create_raw)
+    steps["create"] = create
+    if not create.get("ok"):
+        return json.dumps({"ok": False, "step": "create", "error": create, "steps": steps})
+    iap_id = create["iap_id"]
+
+    # Step 2: Add localization
+    loc_raw = _action_create_iap_localization(iap_id, display_name, iap_description)
+    loc = json.loads(loc_raw)
+    steps["localization"] = loc
+    if not loc.get("ok"):
+        return json.dumps({"ok": False, "step": "localization", "error": loc, "steps": steps})
+
+    # Step 3: Set price
+    price_raw = _action_set_iap_price(iap_id, price_usd)
+    price = json.loads(price_raw)
+    steps["pricing"] = price
+    if not price.get("ok"):
+        return json.dumps({"ok": False, "step": "pricing", "error": price, "steps": steps})
+
+    # Step 4: Optional submit
+    if submit:
+        sub_raw = _action_submit_iap(iap_id)
+        sub = json.loads(sub_raw)
+        steps["submit"] = sub
+
+    return json.dumps({
+        "ok": True,
+        "iap_id": iap_id,
+        "product_id": product_id,
+        "price_usd": price_usd,
+        "steps": steps,
+    })
+
+
+# ---------------------------------------------------------------------------
 # Main tool
 # ---------------------------------------------------------------------------
 
@@ -1253,6 +1462,16 @@ def asc(
     email_addr: Optional[str] = None,
     # Diagnostics
     signature_id: Optional[str] = None,
+    # In-App Purchases
+    iap_id: Optional[str] = None,
+    product_id: Optional[str] = None,
+    iap_type: str = "NON_CONSUMABLE",
+    display_name: Optional[str] = None,
+    iap_description: Optional[str] = None,
+    price_usd: str = "9.99",
+    review_note: Optional[str] = None,
+    locale: str = "en-US",
+    submit_iap: bool = False,
 ) -> str:
     """
     App Store Connect — the WRITE side. Ships apps from CLI.
@@ -1296,6 +1515,14 @@ def asc(
         get_perf_metrics     — Get performance & power metrics for a build (needs build_id)
         get_beta_feedback    — Get TestFlight tester feedback for recent builds (needs app_id)
         diagnose_app         — Composite: all builds + crash signatures in one call (needs app_id)
+
+      IN-APP PURCHASES:
+        list_iaps           — List all IAP products (needs app_id)
+        create_iap          — Create an IAP product (needs app_id + product_id + name, optional iap_type/review_note)
+        create_iap_localization — Add display name + description for a locale (needs iap_id + display_name + iap_description)
+        set_iap_price       — Set IAP price in USD (needs iap_id + price_usd)
+        submit_iap_review   — Submit IAP for review (needs iap_id)
+        create_iap_full     — One call: create + localize + price + optional submit (needs app_id + product_id + name + display_name + iap_description)
 
       COMPOSITE (multi-step in one call):
         testflight_setup    — One call: encryption + beta info + what-to-test + group + assign build (needs app_id + build_id + whats_new)
@@ -1415,6 +1642,34 @@ def asc(
             if not app_id:
                 return json.dumps({"ok": False, "error": "app_id required"})
             return _action_set_beta_app_info(app_id, beta_description, feedback_email)
+        # --- In-App Purchases ---
+        elif action == "list_iaps":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_list_iaps(app_id)
+        elif action == "create_iap":
+            if not app_id or not product_id or not name:
+                return json.dumps({"ok": False, "error": "app_id, product_id, and name required"})
+            return _action_create_iap(app_id, product_id, name, iap_type, review_note or "")
+        elif action == "create_iap_localization":
+            if not iap_id or not display_name or not iap_description:
+                return json.dumps({"ok": False, "error": "iap_id, display_name, and iap_description required"})
+            return _action_create_iap_localization(iap_id, display_name, iap_description, locale)
+        elif action == "set_iap_price":
+            if not iap_id:
+                return json.dumps({"ok": False, "error": "iap_id required"})
+            return _action_set_iap_price(iap_id, price_usd)
+        elif action == "submit_iap_review":
+            if not iap_id:
+                return json.dumps({"ok": False, "error": "iap_id required"})
+            return _action_submit_iap(iap_id)
+        elif action == "create_iap_full":
+            if not app_id or not product_id or not name or not display_name or not iap_description:
+                return json.dumps({"ok": False, "error": "app_id, product_id, name, display_name, and iap_description required"})
+            return _action_create_iap_full(
+                app_id, product_id, name, display_name, iap_description,
+                price_usd, iap_type, review_note or "", submit_iap,
+            )
         # --- Composites ---
         elif action == "testflight_setup":
             if not app_id or not build_id or not whats_new:
@@ -1449,7 +1704,7 @@ def asc(
             return json.dumps({
                 "ok": False,
                 "error": f"Unknown action: {action}",
-                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | testflight_setup | ship_app | get_crash_signatures | get_crash_logs | get_perf_metrics | get_beta_feedback | diagnose_app",
+                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | list_iaps | create_iap | create_iap_localization | set_iap_price | submit_iap_review | create_iap_full | testflight_setup | ship_app | get_crash_signatures | get_crash_logs | get_perf_metrics | get_beta_feedback | diagnose_app",
             })
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
