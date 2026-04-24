@@ -1200,6 +1200,234 @@ def _action_diagnose_app(app_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Preflight — submission readiness check
+# ---------------------------------------------------------------------------
+
+def _action_preflight(app_id: str) -> str:
+    """Check if an app is ready for App Store submission."""
+    checks = {}
+
+    # 1. App exists
+    app = _api("GET", f"/v1/apps/{app_id}")
+    if "ok" in app and not app["ok"]:
+        return json.dumps({"ok": False, "error": f"App not found: {app_id}"})
+    checks["app"] = {"ok": True, "name": app["data"]["attributes"].get("name")}
+
+    # 2. Version exists and is editable
+    versions = _api("GET", f"/v1/apps/{app_id}/appStoreVersions?limit=1")
+    if not versions.get("data"):
+        checks["version"] = {"ok": False, "error": "No app store version found"}
+        return json.dumps({"ok": False, "checks": checks, "blocker": "No version"})
+
+    ver = versions["data"][0]
+    version_id = ver["id"]
+    state = ver["attributes"].get("appStoreState", "UNKNOWN")
+    checks["version"] = {"ok": True, "version": ver["attributes"].get("versionString"), "state": state}
+
+    # 3. Build attached
+    build_rel = _api("GET", f"/v1/appStoreVersions/{version_id}/build")
+    has_build = bool(build_rel.get("data"))
+    checks["build_attached"] = {"ok": has_build}
+    if has_build:
+        checks["build_attached"]["build_id"] = build_rel["data"]["id"]
+
+    # 4. Metadata (en-US localization with description)
+    locs = _api("GET", f"/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations")
+    en_loc = None
+    for loc in locs.get("data", []):
+        if loc["attributes"]["locale"] == "en-US":
+            en_loc = loc
+            break
+    if en_loc:
+        attrs = en_loc["attributes"]
+        has_desc = bool(attrs.get("description"))
+        has_keywords = bool(attrs.get("keywords"))
+        checks["metadata"] = {"ok": has_desc, "description": has_desc, "keywords": has_keywords}
+    else:
+        checks["metadata"] = {"ok": False, "error": "No en-US localization"}
+
+    # 5. Screenshots
+    if en_loc:
+        sets = _api("GET", f"/v1/appStoreVersionLocalizations/{en_loc['id']}/appScreenshotSets")
+        screenshot_count = 0
+        for s in sets.get("data", []):
+            shots = _api("GET", f"/v1/appScreenshotSets/{s['id']}/appScreenshots")
+            screenshot_count += len(shots.get("data", []))
+        checks["screenshots"] = {"ok": screenshot_count > 0, "count": screenshot_count}
+    else:
+        checks["screenshots"] = {"ok": False, "count": 0}
+
+    # 6. Age rating
+    infos = _api("GET", f"/v1/apps/{app_id}/appInfos")
+    checks["age_rating"] = {"ok": bool(infos.get("data"))}
+
+    # 7. Review detail
+    review = _api("GET", f"/v1/appStoreVersions/{version_id}/appStoreReviewDetail")
+    checks["review_detail"] = {"ok": bool(review.get("data"))}
+
+    # Summary
+    all_ok = all(c.get("ok", False) for c in checks.values())
+    blockers = [name for name, c in checks.items() if not c.get("ok", False)]
+
+    return json.dumps({
+        "ok": all_ok,
+        "ready_to_submit": all_ok,
+        "checks": checks,
+        "blockers": blockers if blockers else None,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Auto-Renewable Subscription actions
+# ---------------------------------------------------------------------------
+
+def _action_list_subscription_groups(app_id: str) -> str:
+    result = _api("GET", f"/v1/apps/{app_id}/subscriptionGroups?limit=50")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    groups = []
+    for g in result.get("data", []):
+        a = g["attributes"]
+        groups.append({"id": g["id"], "name": a.get("referenceName")})
+    return json.dumps({"ok": True, "groups": groups, "count": len(groups)})
+
+
+def _action_create_subscription_group(app_id: str, ref_name: str) -> str:
+    result = _api("POST", "/v1/subscriptionGroups", {
+        "data": {
+            "type": "subscriptionGroups",
+            "attributes": {"referenceName": ref_name},
+            "relationships": {
+                "app": {"data": {"type": "apps", "id": app_id}},
+            },
+        }
+    })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "group_id": result["data"]["id"], "name": ref_name})
+
+
+def _action_list_subscriptions(group_id: str) -> str:
+    result = _api("GET", f"/v1/subscriptionGroups/{group_id}/subscriptions?limit=50")
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    subs = []
+    for s in result.get("data", []):
+        a = s["attributes"]
+        subs.append({
+            "id": s["id"],
+            "name": a.get("name"),
+            "productId": a.get("productId"),
+            "state": a.get("state"),
+            "familySharable": a.get("familySharable"),
+            "groupLevel": a.get("groupLevel"),
+        })
+    return json.dumps({"ok": True, "subscriptions": subs, "count": len(subs)})
+
+
+def _action_create_subscription(
+    group_id: str, product_id: str, ref_name: str,
+    group_level: int = 1, family_sharable: bool = False,
+    review_note: str = "",
+) -> str:
+    attrs: Dict[str, Any] = {
+        "name": ref_name,
+        "productId": product_id,
+        "familySharable": family_sharable,
+        "groupLevel": group_level,
+        "reviewNote": review_note,
+    }
+    result = _api("POST", "/v1/subscriptions", {
+        "data": {
+            "type": "subscriptions",
+            "attributes": attrs,
+            "relationships": {
+                "group": {"data": {"type": "subscriptionGroups", "id": group_id}},
+            },
+        }
+    })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    sub_data = result.get("data", {})
+    return json.dumps({
+        "ok": True,
+        "subscription_id": sub_data.get("id"),
+        "productId": sub_data.get("attributes", {}).get("productId"),
+        "state": sub_data.get("attributes", {}).get("state"),
+    })
+
+
+def _action_create_subscription_localization(
+    subscription_id: str, display_name: str, sub_description: str, locale: str = "en-US",
+) -> str:
+    result = _api("POST", "/v1/subscriptionLocalizations", {
+        "data": {
+            "type": "subscriptionLocalizations",
+            "attributes": {
+                "name": display_name,
+                "description": sub_description,
+                "locale": locale,
+            },
+            "relationships": {
+                "subscription": {"data": {"type": "subscriptions", "id": subscription_id}},
+            },
+        }
+    })
+    if "ok" in result and not result["ok"]:
+        return json.dumps(result)
+    return json.dumps({"ok": True, "localization_id": result["data"]["id"]})
+
+
+def _action_create_subscription_full(
+    app_id: str, group_name: str, product_id: str, ref_name: str,
+    display_name: str, sub_description: str,
+    group_level: int = 1, family_sharable: bool = False,
+    review_note: str = "",
+) -> str:
+    """Composite: find/create subscription group + subscription + localization."""
+    steps = {}
+
+    # 1. Find or create group
+    groups = _api("GET", f"/v1/apps/{app_id}/subscriptionGroups?limit=50")
+    group_id = None
+    if groups.get("data"):
+        for g in groups["data"]:
+            if g["attributes"].get("referenceName") == group_name:
+                group_id = g["id"]
+                steps["group"] = {"action": "found", "id": group_id}
+                break
+    if not group_id:
+        grp = json.loads(_action_create_subscription_group(app_id, group_name))
+        if not grp.get("ok"):
+            return json.dumps({"ok": False, "step": "create_group", "error": grp})
+        group_id = grp["group_id"]
+        steps["group"] = {"action": "created", "id": group_id}
+
+    # 2. Create subscription
+    sub = json.loads(_action_create_subscription(
+        group_id, product_id, ref_name, group_level, family_sharable, review_note
+    ))
+    steps["subscription"] = sub
+    if not sub.get("ok"):
+        return json.dumps({"ok": False, "step": "create_subscription", "error": sub, "steps": steps})
+    subscription_id = sub["subscription_id"]
+
+    # 3. Add localization
+    loc = json.loads(_action_create_subscription_localization(
+        subscription_id, display_name, sub_description
+    ))
+    steps["localization"] = loc
+
+    return json.dumps({
+        "ok": True,
+        "subscription_id": subscription_id,
+        "product_id": product_id,
+        "group_id": group_id,
+        "steps": steps,
+    })
+
+
+# ---------------------------------------------------------------------------
 # In-App Purchase actions
 # ---------------------------------------------------------------------------
 
@@ -1472,6 +1700,11 @@ def asc(
     review_note: Optional[str] = None,
     locale: str = "en-US",
     submit_iap: bool = False,
+    # Subscriptions
+    subscription_id: Optional[str] = None,
+    sub_description: Optional[str] = None,
+    group_level: int = 1,
+    family_sharable: bool = False,
 ) -> str:
     """
     App Store Connect — the WRITE side. Ships apps from CLI.
@@ -1523,6 +1756,17 @@ def asc(
         set_iap_price       — Set IAP price in USD (needs iap_id + price_usd)
         submit_iap_review   — Submit IAP for review (needs iap_id)
         create_iap_full     — One call: create + localize + price + optional submit (needs app_id + product_id + name + display_name + iap_description)
+
+      PREFLIGHT:
+        preflight           — Check submission readiness (needs app_id). Returns checklist of what's ready and what's blocking.
+
+      AUTO-RENEWABLE SUBSCRIPTIONS:
+        list_subscription_groups    — List subscription groups (needs app_id)
+        create_subscription_group   — Create a subscription group (needs app_id + name)
+        list_subscriptions          — List subscriptions in a group (needs group_id)
+        create_subscription         — Create a subscription (needs group_id + product_id + name)
+        create_subscription_localization — Add display name + description (needs subscription_id + display_name + sub_description)
+        create_subscription_full    — One call: group + subscription + localization (needs app_id + group_name + product_id + name + display_name + sub_description)
 
       COMPOSITE (multi-step in one call):
         testflight_setup    — One call: encryption + beta info + what-to-test + group + assign build (needs app_id + build_id + whats_new)
@@ -1670,6 +1914,39 @@ def asc(
                 app_id, product_id, name, display_name, iap_description,
                 price_usd, iap_type, review_note or "", submit_iap,
             )
+        # --- Preflight ---
+        elif action == "preflight":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_preflight(app_id)
+        # --- Subscriptions ---
+        elif action == "list_subscription_groups":
+            if not app_id:
+                return json.dumps({"ok": False, "error": "app_id required"})
+            return _action_list_subscription_groups(app_id)
+        elif action == "create_subscription_group":
+            if not app_id or not name:
+                return json.dumps({"ok": False, "error": "app_id and name required"})
+            return _action_create_subscription_group(app_id, name)
+        elif action == "list_subscriptions":
+            if not group_id:
+                return json.dumps({"ok": False, "error": "group_id required"})
+            return _action_list_subscriptions(group_id)
+        elif action == "create_subscription":
+            if not group_id or not product_id or not name:
+                return json.dumps({"ok": False, "error": "group_id, product_id, and name required"})
+            return _action_create_subscription(group_id, product_id, name, group_level, family_sharable, review_note or "")
+        elif action == "create_subscription_localization":
+            if not subscription_id or not display_name or not sub_description:
+                return json.dumps({"ok": False, "error": "subscription_id, display_name, and sub_description required"})
+            return _action_create_subscription_localization(subscription_id, display_name, sub_description, locale)
+        elif action == "create_subscription_full":
+            if not app_id or not product_id or not name or not display_name or not sub_description:
+                return json.dumps({"ok": False, "error": "app_id, group_name, product_id, name, display_name, and sub_description required"})
+            return _action_create_subscription_full(
+                app_id, group_name, product_id, name, display_name, sub_description,
+                group_level, family_sharable, review_note or "",
+            )
         # --- Composites ---
         elif action == "testflight_setup":
             if not app_id or not build_id or not whats_new:
@@ -1704,7 +1981,7 @@ def asc(
             return json.dumps({
                 "ok": False,
                 "error": f"Unknown action: {action}",
-                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | list_iaps | create_iap | create_iap_localization | set_iap_price | submit_iap_review | create_iap_full | testflight_setup | ship_app | get_crash_signatures | get_crash_logs | get_perf_metrics | get_beta_feedback | diagnose_app",
+                "actions": "schema | list_apps | find_app | get_app | get_version | get_builds | check_submission | preflight | list_beta_groups | list_beta_testers | register_bundle_id | upload_metadata | upload_app_info | set_age_rating | set_copyright | set_content_rights | set_encryption | set_pricing_free | attach_build | create_review_detail | upload_screenshots | submit_for_review | create_beta_group | add_build_to_group | add_beta_tester | set_beta_whats_new | set_beta_app_info | list_iaps | create_iap | create_iap_localization | set_iap_price | submit_iap_review | create_iap_full | list_subscription_groups | create_subscription_group | list_subscriptions | create_subscription | create_subscription_localization | create_subscription_full | testflight_setup | ship_app | get_crash_signatures | get_crash_logs | get_perf_metrics | get_beta_feedback | diagnose_app",
             })
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
